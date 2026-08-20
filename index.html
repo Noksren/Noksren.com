@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Norix Corridor</title>
+  <style>
+    html,body{margin:0;height:100%;overflow:hidden;background:#05070d;color:#eef3ff;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+    canvas{display:block}
+    #ui{position:fixed;inset:0;pointer-events:none}
+    .panel{pointer-events:auto;background:rgba(8,12,24,.78);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.12);box-shadow:0 20px 60px #0008;border-radius:18px}
+    #login{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(390px,calc(100% - 32px));padding:26px}
+    h1{margin:0 0 6px;font-size:28px} p{color:#aeb9d4;margin:7px 0 18px}
+    input,button{box-sizing:border-box;width:100%;padding:12px 14px;border-radius:12px;border:1px solid #ffffff20;background:#0c1222;color:#fff;margin:6px 0;font:inherit}
+    button{cursor:pointer;background:#4d6cff;border:0;font-weight:700} button.secondary{background:#ffffff12}
+    #hud{display:none;position:absolute;left:18px;right:18px;top:18px;align-items:center;justify-content:space-between}
+    #hud .left,#hud .right{display:flex;gap:8px;align-items:center}
+    .pill{padding:9px 12px;border-radius:999px;background:#080d1acc;border:1px solid #ffffff18}
+    #drawer{display:none;position:absolute;right:18px;top:70px;width:min(430px,calc(100% - 36px));max-height:70vh;padding:18px;overflow:auto}
+    .file{display:flex;justify-content:space-between;gap:10px;padding:11px;border-bottom:1px solid #ffffff12}
+    .file small{display:block;color:#8f9ab4;word-break:break-all}
+    #hint{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);padding:10px 15px}
+    .hidden{display:none!important}.error{color:#ff8f9b}.ok{color:#79f2b0}
+    label{display:block;margin-top:8px;color:#aeb9d4;font-size:13px}
+  </style>
+</head>
+<body>
+<div id="ui">
+  <section id="login" class="panel">
+    <h1>Norix Corridor</h1>
+    <p>3D 虚拟住户走廊 · 每个房间代表一个用户</p>
+    <input id="phone" placeholder="+8613800138000" autocomplete="tel">
+    <input id="password" type="password" placeholder="密码" autocomplete="current-password">
+    <button id="signup">注册</button>
+    <button id="signin" class="secondary">登录</button>
+    <div id="msg"></div>
+  </section>
+
+  <div id="hud">
+    <div class="left">
+      <span class="pill">Norix</span><span id="who" class="pill"></span>
+    </div>
+    <div class="right">
+      <button id="filesBtn" style="width:auto;margin:0">我的住户</button>
+      <button id="logout" class="secondary" style="width:auto;margin:0">退出</button>
+    </div>
+  </div>
+
+  <section id="drawer" class="panel">
+    <h2 style="margin-top:0">我的房间</h2>
+    <label>上传文件（浏览器允许的任意文件类型）</label>
+    <input id="upload" type="file">
+    <div id="uploadMsg"></div>
+    <div id="fileList"></div>
+  </section>
+
+  <div id="hint" class="panel">WASD / 方向键移动 · 鼠标拖动视角 · 走到门前查看住户</div>
+</div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js';
+
+const CFG = {
+  supabaseUrl: "",       // 填入你的 Supabase Project URL
+  supabaseAnonKey: ""    // 填入你的 Supabase anon/public key
+};
+
+let supabase = null;
+if (CFG.supabaseUrl && CFG.supabaseAnonKey) {
+  const mod = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm');
+  supabase = mod.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey);
+}
+
+const $ = id => document.getElementById(id);
+function msg(t, cls=""){ $("msg").className=cls; $("msg").textContent=t; }
+function uploadMsg(t, cls=""){ $("uploadMsg").className=cls; $("uploadMsg").textContent=t; }
+
+$("signup").onclick = async () => {
+  if(!supabase) return msg("演示页面已就绪；先在 index.html 填入 Supabase 配置。","error");
+  const phone=$("phone").value.trim(), password=$("password").value;
+  if(!phone || password.length<6) return msg("请输入完整手机号和至少 6 位密码。","error");
+  const {error}=await supabase.auth.signUp({phone,password});
+  msg(error ? error.message : "注册请求已提交；若项目开启手机验证，请完成短信验证后登录。", error?"error":"ok");
+};
+$("signin").onclick = async () => {
+  if(!supabase) return msg("演示页面已就绪；先在 index.html 填入 Supabase 配置。","error");
+  const {data,error}=await supabase.auth.signInWithPassword({phone:$("phone").value.trim(),password:$("password").value});
+  if(error) return msg(error.message,"error");
+  enter(data.user);
+};
+$("logout").onclick = async()=>{ if(supabase) await supabase.auth.signOut(); location.reload(); };
+$("filesBtn").onclick=()=> $("drawer").style.display=$("drawer").style.display==="block"?"none":"block";
+
+async function enter(user){
+  $("login").style.display="none"; $("hud").style.display="flex"; $("who").textContent=user.phone||"用户";
+  buildWorld(user);
+  await loadFiles(user);
+}
+
+$("upload").onchange = async (e)=>{
+  const file=e.target.files[0]; if(!file || !supabase) return;
+  const user=(await supabase.auth.getUser()).data.user;
+  if(!user) return;
+  uploadMsg("上传中…");
+  // 路径按用户 UUID 隔离，防止用户互相覆盖。
+  const path=`${user.id}/${Date.now()}-${file.name.replace(/[^\w.\-()\u4e00-\u9fff ]/g,"_")}`;
+  const {error}=await supabase.storage.from("user-files").upload(path,file,{upsert:false,contentType:file.type||"application/octet-stream"});
+  if(error) return uploadMsg(error.message,"error");
+  await supabase.from("files").insert({owner_id:user.id,path,name:file.name,size:file.size,mime:file.type||"application/octet-stream"});
+  uploadMsg("上传完成","ok"); await loadFiles(user);
+};
+
+async function loadFiles(user){
+  if(!supabase) return;
+  const {data,error}=await supabase.from("files").select("*").eq("owner_id",user.id).order("created_at",{ascending:false});
+  if(error) return;
+  $("fileList").innerHTML="";
+  for(const f of data||[]){
+    const row=document.createElement("div"); row.className="file";
+    const left=document.createElement("div"); left.innerHTML=`<b>${escapeHtml(f.name)}</b><small>${f.mime} · ${formatBytes(f.size)}</small>`;
+    const b=document.createElement("button"); b.textContent="下载"; b.style.width="auto"; b.onclick=async()=>{
+      const {data}=await supabase.storage.from("user-files").createSignedUrl(f.path,300);
+      if(data?.signedUrl) location.href=data.signedUrl;
+    };
+    row.append(left,b); $("fileList").append(row);
+  }
+}
+function escapeHtml(s){return s.replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));}
+function formatBytes(n){if(n<1024)return n+" B";let u=["KB","MB","GB","TB"];let i=-1;do{n/=1024;i++}while(n>=1024&&i<u.length-1);return n.toFixed(1)+" "+u[i];}
+
+// ---------- 3D corridor ----------
+function buildWorld(user){
+  const scene=new THREE.Scene();
+  scene.background=new THREE.Color(0x05070d);
+  scene.fog=new THREE.Fog(0x05070d,10,80);
+  const camera=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,.05,200);
+  camera.position.set(0,1.7,10);
+
+  const renderer=new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2)); renderer.setSize(innerWidth,innerHeight);
+  document.body.prepend(renderer.domElement);
+
+  scene.add(new THREE.HemisphereLight(0x9fb8ff,0x10131c,1.4));
+  const floor=new THREE.Mesh(new THREE.PlaneGeometry(18,120),new THREE.MeshStandardMaterial({color:0x151b29,roughness:.7}));
+  floor.rotation.x=-Math.PI/2; scene.add(floor);
+
+  const wallMat=new THREE.MeshStandardMaterial({color:0x20283a,roughness:.75});
+  for(const x of [-5,5]){
+    const w=new THREE.Mesh(new THREE.BoxGeometry(.35,5,120),wallMat); w.position.set(x,2.5,-50); scene.add(w);
+  }
+  for(let z=5;z>-100;z-=8){
+    const ceil=new THREE.Mesh(new THREE.BoxGeometry(9.6,.2,7.6),new THREE.MeshStandardMaterial({color:0x0d1220}));
+    ceil.position.set(0,5,z); scene.add(ceil);
+    const light=new THREE.PointLight(0x8aa6ff,1.4,9); light.position.set(0,4.4,z); scene.add(light);
+    makeRoom(scene,z,user);
+  }
+
+  const keys={};
+  addEventListener("keydown",e=>keys[e.key.toLowerCase()]=true);
+  addEventListener("keyup",e=>keys[e.key.toLowerCase()]=false);
+  let yaw=0,pitch=0,drag=false,lastX=0,lastY=0;
+  renderer.domElement.onpointerdown=e=>{drag=true;lastX=e.clientX;lastY=e.clientY};
+  addEventListener("pointerup",()=>drag=false);
+  addEventListener("pointermove",e=>{if(!drag)return;yaw-=(e.clientX-lastX)*.004;pitch-=(e.clientY-lastY)*.003;pitch=Math.max(-1.2,Math.min(1.2,pitch));lastX=e.clientX;lastY=e.clientY;});
+  function loop(){
+    requestAnimationFrame(loop);
+    const v=new THREE.Vector3();
+    if(keys.w||keys.arrowup)v.z-=1;if(keys.s||keys.arrowdown)v.z+=1;
+    if(keys.a||keys.arrowleft)v.x-=1;if(keys.d||keys.arrowright)v.x+=1;
+    if(v.length()) v.normalize().multiplyScalar(.11);
+    const forward=new THREE.Vector3(-Math.sin(yaw),0,-Math.cos(yaw)), right=new THREE.Vector3(Math.cos(yaw),0,-Math.sin(yaw));
+    camera.position.addScaledVector(forward,v.z); camera.position.addScaledVector(right,v.x);
+    camera.position.x=Math.max(-4.2,Math.min(4.2,camera.position.x)); camera.position.z=Math.min(10,Math.max(-108,camera.position.z));
+    camera.rotation.order="YXZ"; camera.rotation.y=yaw; camera.rotation.x=pitch;
+    renderer.render(scene,camera);
+  } loop();
+  addEventListener("resize",()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+}
+function makeRoom(scene,z,user){
+  const door=new THREE.Mesh(new THREE.BoxGeometry(2.2,3.4,.18),new THREE.MeshStandardMaterial({color:0x46557a,metalness:.2,roughness:.4}));
+  door.position.set(-3.95,1.7,z);scene.add(door);
+  const sign=new THREE.Mesh(new THREE.BoxGeometry(1.9,.48,.06),new THREE.MeshStandardMaterial({color:0x111827,emissive:0x16264b}));
+  sign.position.set(-3.95,3.65,z-.12);scene.add(sign);
+}
+if(supabase){
+  const {data}=await supabase.auth.getSession();
+  if(data.session) enter(data.session.user);
+}
+</script>
+</body>
+</html>
